@@ -1,3 +1,6 @@
 Dockerfile
 __pycache__/
 instance/
+swarm/stack.yml
+.vagrant/
+swarm/.vagrant/

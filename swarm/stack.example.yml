@@ -1,0 +1,52 @@
+version: "3.8"
+
+services:
+  db:
+    image: docker.io/library/mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: CHANGE_ME_ROOT_PASSWORD
+      MYSQL_DATABASE: tempconverter
+      MYSQL_USER: tempapp
+      MYSQL_PASSWORD: CHANGE_ME_APP_PASSWORD
+    volumes:
+      - db-data:/var/lib/mysql
+    networks:
+      - tempconverter-net
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: on-failure
+
+  app:
+    image: ghcr.io/ayakyh/tempconverter:dev
+    environment:
+      DB_HOST: db
+      DB_NAME: tempconverter
+      DB_USER: tempapp
+      DB_PASS: CHANGE_ME_APP_PASSWORD
+      STUDENT: Corentin Branchut
+      COLLEGE: Algebra Bernays University
+    ports:
+      - target: 5000
+        published: 80
+        protocol: tcp
+        mode: ingress
+    networks:
+      - tempconverter-net
+    deploy:
+      replicas: 2
+      placement:
+        max_replicas_per_node: 1
+      restart_policy:
+        condition: on-failure
+        delay: 10s
+
+networks:
+  tempconverter-net:
+    driver: overlay
+
+volumes:
+  db-data:
