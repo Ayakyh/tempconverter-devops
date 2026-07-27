@@ -22,6 +22,7 @@ RUN useradd \
     appuser
 
 COPY --chown=appuser:appuser app.py .
+COPY --chown=appuser:appuser converter.py .
 COPY --chown=appuser:appuser templates ./templates
 
 USER appuser
