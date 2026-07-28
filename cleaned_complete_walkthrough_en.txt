@@ -1,0 +1,879 @@
+﻿TEMPCONVERTER — CLEANED COMPLETE TECHNICAL WALKTHROUGH
+=====================================================
+
+Purpose
+-------
+This document consolidates the different PowerShell transcripts and histories created
+during the project. Duplicates, failed attempts, tool installation steps, long download
+outputs, and commands unrelated to the requested tasks have been removed.
+
+All sensitive data has been replaced with generic placeholders:
+- <DB_ROOT_PASSWORD>
+- <DB_APP_PASSWORD>
+- <GHCR_TOKEN>
+- <SWARM_WORKER_TOKEN>
+
+Project
+-------
+Application: TempConverter
+Student: Corentin Branchut
+Institution: Algebra Bernays University
+Personal repository: https://github.com/Ayakyh/tempconverter-devops.git
+Working branch: devops-practice
+Container image: ghcr.io/ayakyh/tempconverter:dev
+
+===============================================================================
+1. REPOSITORY PREPARATION AND CONTAINERISATION
+===============================================================================
+
+The original repository was cloned and then configured so that all changes would be
+pushed only to the personal repository.
+
+Main commands:
+
+    Set-Location C:\Dev
+    git clone https://github.com/jstanesic/tempconverter.git
+    Set-Location .\tempconverter
+
+    git remote rename origin upstream
+    git remote add origin https://github.com/Ayakyh/tempconverter-devops.git
+    git remote set-url --push upstream DISABLED
+
+    git switch -c devops-practice
+    git remote -v
+    git branch --show-current
+
+Resulting configuration:
+
+    origin    https://github.com/Ayakyh/tempconverter-devops.git
+    upstream  professor source repository, read-only
+    branch    devops-practice
+
+Files added:
+- Containerfile
+- .containerignore
+
+Final container characteristics:
+- Python 3.12 slim base image;
+- dependencies installed from requirements.txt;
+- application, templates, and conversion module copied into the image;
+- port 5000 exposed;
+- execution with a non-privileged user;
+- application started through Python.
+
+Build and verification:
+
+    podman build --tag tempconverter:latest .
+
+    podman images localhost/tempconverter
+
+    podman image inspect localhost/tempconverter:latest `
+      --format 'User={{.Config.User}} Ports={{json .Config.ExposedPorts}} Cmd={{json .Config.Cmd}}'
+
+Result:
+- successful build;
+- port 5000 exposed;
+- application running as a non-root user.
+
+Git save:
+
+    git add Containerfile .containerignore
+    git commit -m "Containerize tempconverter application"
+    git push -u origin devops-practice
+
+Commit:
+    52a1787 Containerize tempconverter application
+
+===============================================================================
+2. LOCAL DEPLOYMENT WITH PODMAN
+===============================================================================
+
+Creation of the dedicated network and persistent volume:
+
+    podman network create tempconverter-net
+    podman volume create tempconverter-db-data
+
+    podman network ls
+    podman volume ls
+
+Passwords were defined only in local variables:
+
+    $DbRootPassword = '<DB_ROOT_PASSWORD>'
+    $DbPassword = '<DB_APP_PASSWORD>'
+
+Starting MySQL:
+
+    podman run -d `
+      --name tempconverter-db `
+      --network tempconverter-net `
+      -e "MYSQL_ROOT_PASSWORD=$DbRootPassword" `
+      -e "MYSQL_DATABASE=tempconverter" `
+      -e "MYSQL_USER=tempapp" `
+      -e "MYSQL_PASSWORD=$DbPassword" `
+      -v tempconverter-db-data:/var/lib/mysql `
+      docker.io/library/mysql:8.0
+
+Database verification:
+
+    podman exec tempconverter-db mysql `
+      -utempapp `
+      "-p$DbPassword" `
+      tempconverter `
+      -e "SELECT CURRENT_USER() AS mysql_user, DATABASE() AS db_name;"
+
+Result:
+- successful connection with the tempapp user;
+- active database: tempconverter.
+
+Starting the application:
+
+    podman run -d `
+      --name tempconverter-app `
+      --network tempconverter-net `
+      -p 5000:5000 `
+      -e "DB_USER=tempapp" `
+      -e "DB_PASS=$DbPassword" `
+      -e "DB_HOST=tempconverter-db" `
+      -e "DB_NAME=tempconverter" `
+      -e "STUDENT=Corentin Branchut" `
+      -e "COLLEGE=Algebra Bernays University" `
+      localhost/tempconverter:latest
+
+Tests:
+
+    $response = Invoke-WebRequest -UseBasicParsing http://localhost:5000
+    $response.StatusCode
+
+Result:
+    200
+
+The page displayed:
+    Hosted by student Corentin Branchut attending Algebra Bernays University.
+
+A conversion was performed in the interface and the database was checked:
+
+    podman exec tempconverter-db mysql `
+      -utempapp `
+      "-p$DbPassword" `
+      tempconverter `
+      -e "SHOW TABLES; SELECT * FROM temperature;"
+
+Result:
+- temperature table created;
+- conversion stored in MySQL;
+- persistence provided by the tempconverter-db-data volume.
+
+The HTML title was standardised:
+
+    <title>TempConverter</title>
+
+Rebuilding and restarting the application:
+
+    podman build --tag tempconverter:dev .
+    podman rm -f tempconverter-app
+
+    podman run -d `
+      --name tempconverter-app `
+      --network tempconverter-net `
+      -p 5000:5000 `
+      -e "DB_USER=tempapp" `
+      -e "DB_PASS=$DbPassword" `
+      -e "DB_HOST=tempconverter-db" `
+      -e "DB_NAME=tempconverter" `
+      -e "STUDENT=Corentin Branchut" `
+      -e "COLLEGE=Algebra Bernays University" `
+      localhost/tempconverter:dev
+
+    $response = Invoke-WebRequest -UseBasicParsing http://localhost:5000
+    $response.StatusCode
+    $response.Content | Select-String '<title>TempConverter</title>'
+
+Result:
+- HTTP 200;
+- TempConverter title found.
+
+Git save:
+
+    git add templates/index.html
+    git commit -m "Set HTML title to TempConverter"
+    git push
+
+Commit:
+    bc5c6d7 Set HTML title to TempConverter
+
+Resource measurement:
+
+    podman stats --no-stream tempconverter-app tempconverter-db
+
+Observed values during testing:
+- Flask application: approximately 100 MB of memory;
+- MySQL: approximately 386 MB of memory;
+- total: approximately 485 MB;
+- low CPU usage while idle.
+
+===============================================================================
+3. AUTOMATED TESTS AND CONTINUOUS INTEGRATION
+===============================================================================
+
+A testable conversion module was added:
+
+    converter.py
+
+Function:
+    celsius_to_fahrenheit(celsius)
+
+Unit tests were added in:
+    tests/test_unit.py
+
+Test cases:
+- 0 °C = 32 °F
+- 20 °C = 68 °F
+- 100 °C = 212 °F
+- -40 °C = -40 °F
+
+Local execution of tests in a Python container:
+
+    $RepoPath = (Get-Location).Path
+
+    podman run --rm `
+      -e "PYTHONPATH=/workspace" `
+      -v "${RepoPath}:/workspace" `
+      -w /workspace `
+      docker.io/library/python:3.12-slim-bookworm `
+      sh -c "pip install -q pytest && python -m pytest -q"
+
+Result:
+- all unit tests passed.
+
+Workflow added:
+    .github/workflows/ci.yml
+
+The workflow performs:
+- source code checkout;
+- Python setup;
+- MySQL service startup;
+- unit test execution;
+- database integration test;
+- container image build.
+
+Validation:
+- GitHub Actions workflow completed successfully.
+
+Git save:
+
+    git add app.py converter.py Containerfile tests .github
+    git commit -m "Add simple tests and CI pipeline"
+    git push
+
+Commit:
+    31c7159 Add simple tests and CI pipeline
+
+===============================================================================
+4. IMAGE PUBLICATION
+===============================================================================
+
+Registry authentication without storing the token in project files:
+
+    podman login ghcr.io -u Ayakyh
+
+Tagging:
+
+    podman tag localhost/tempconverter:latest `
+      ghcr.io/ayakyh/tempconverter:latest
+
+    podman tag localhost/tempconverter:dev `
+      ghcr.io/ayakyh/tempconverter:dev
+
+Publication:
+
+    podman push ghcr.io/ayakyh/tempconverter:latest
+    podman push ghcr.io/ayakyh/tempconverter:dev
+
+Published images:
+- ghcr.io/ayakyh/tempconverter:latest
+- ghcr.io/ayakyh/tempconverter:dev
+
+===============================================================================
+5. ORCHESTRATION WITH DOCKER SWARM
+===============================================================================
+
+Architecture:
+- swarm-manager: 192.168.56.10
+- swarm-worker1: 192.168.56.11
+- swarm-worker2: 192.168.56.12
+
+The three virtual machines were defined in:
+    swarm/Vagrantfile
+
+Docker was installed automatically through:
+    swarm/install-docker.sh
+
+Starting the infrastructure:
+
+    Set-Location C:\Dev\tempconverter\swarm
+    vagrant up --provider=virtualbox
+    vagrant status
+
+Final result:
+- swarm-manager: running
+- swarm-worker1: running
+- swarm-worker2: running
+
+Verification:
+
+    vagrant ssh swarm-manager -c "hostname && sudo docker --version && hostname -I"
+    vagrant ssh swarm-worker1 -c "hostname && sudo docker --version && hostname -I"
+    vagrant ssh swarm-worker2 -c "hostname && sudo docker --version && hostname -I"
+
+Creating the Swarm:
+
+    vagrant ssh swarm-manager -c `
+      "sudo docker swarm init --advertise-addr 192.168.56.10"
+
+The real worker token has been replaced in this document:
+
+    $WorkerToken = '<SWARM_WORKER_TOKEN>'
+
+    vagrant ssh swarm-worker1 -c `
+      "sudo docker swarm join --token $WorkerToken 192.168.56.10:2377"
+
+    vagrant ssh swarm-worker2 -c `
+      "sudo docker swarm join --token $WorkerToken 192.168.56.10:2377"
+
+Cluster verification:
+
+    vagrant ssh swarm-manager -c "sudo docker node ls"
+
+Result:
+    swarm-manager   Ready   Active   Leader
+    swarm-worker1   Ready   Active
+    swarm-worker2   Ready   Active
+
+The worker token was then rotated:
+
+    vagrant ssh swarm-manager -c `
+      "sudo docker swarm join-token --rotate -q worker > /dev/null"
+
+Deployment:
+- local sensitive file: swarm/stack.yml, ignored by Git;
+- publishable example: swarm/stack.example.yml;
+- overlay network: tempconverter-net;
+- MySQL volume: db-data;
+- MySQL: one replica on the manager;
+- application: two replicas;
+- maximum of one application replica per node;
+- port 80 published through the routing mesh.
+
+The private registry was authenticated on the manager and the stack was deployed:
+
+    vagrant upload .\stack.yml /home/vagrant/stack.yml swarm-manager
+
+    vagrant ssh swarm-manager -c `
+      "sudo docker stack deploy --with-registry-auth -c /home/vagrant/stack.yml tempconverter"
+
+Verification:
+
+    vagrant ssh swarm-manager -c `
+      "sudo docker stack services tempconverter"
+
+Result:
+    tempconverter_app   replicated   2/2   *:80->5000/tcp
+    tempconverter_db    replicated   1/1
+
+Routing mesh tests:
+
+    Invoke-WebRequest -UseBasicParsing http://192.168.56.10 |
+      Select-Object StatusCode
+
+    Invoke-WebRequest -UseBasicParsing http://192.168.56.11 |
+      Select-Object StatusCode
+
+    Invoke-WebRequest -UseBasicParsing http://192.168.56.12 |
+      Select-Object StatusCode
+
+Result:
+    200
+    200
+    200
+
+The same application was therefore reachable through all three nodes.
+
+MySQL verification with:
+    swarm/check-db.sh
+
+    vagrant upload .\check-db.sh /home/vagrant/check-db.sh swarm-manager
+    vagrant ssh swarm-manager -c "chmod +x /home/vagrant/check-db.sh"
+    vagrant ssh swarm-manager -c "/home/vagrant/check-db.sh"
+
+Result:
+    Tables_in_tempconverter
+    temperature
+
+    id   celsius   fahrenheit
+    1    20        68
+
+Scaling test:
+
+    vagrant ssh swarm-manager -c `
+      "sudo docker service scale tempconverter_app=3"
+
+Result:
+    overall progress: 3 out of 3 tasks
+    tempconverter_app   replicated   3/3
+
+Distribution:
+- one replica on swarm-manager;
+- one replica on swarm-worker1;
+- one replica on swarm-worker2.
+
+All three addresses continued to return HTTP 200.
+
+Return to two replicas:
+
+    vagrant ssh swarm-manager -c `
+      "sudo docker service scale tempconverter_app=2"
+
+Result:
+    overall progress: 2 out of 2 tasks
+    tempconverter_app   replicated   2/2
+
+Secret protection before Git:
+
+    swarm/stack.yml            ignored
+    swarm/stack.example.yml    CHANGE_ME values
+    swarm/.vagrant/            ignored
+    .vagrant/                  ignored
+
+Control:
+
+    git grep --cached -n -E 'ghp_|SWMTKN|PRIVATE KEY' -- .
+
+Result:
+- no sensitive data found in the Git index.
+
+Git save:
+
+    git add .gitignore .gitattributes `
+      swarm/Vagrantfile `
+      swarm/install-docker.sh `
+      swarm/check-db.sh `
+      swarm/stack.example.yml
+
+    git commit -m "Add Docker Swarm deployment"
+    git push origin devops-practice
+
+Commit:
+    3864f10 Add Docker Swarm deployment
+
+The machines were stopped without being destroyed:
+
+    vagrant halt
+
+===============================================================================
+6. ORCHESTRATION WITH KUBERNETES AND KIND
+===============================================================================
+
+Architecture:
+- one control-plane node;
+- three worker nodes;
+- cluster: tempconverter-k8s;
+- namespace: tempconverter.
+
+Dedicated Podman machine:
+- name: podman-kind;
+- 6 processors;
+- 6 GiB memory;
+- 60 GiB disk;
+- rootful mode.
+
+Startup:
+
+    podman machine start podman-kind
+    podman system connection default podman-kind-root
+    $env:KIND_EXPERIMENTAL_PROVIDER = "podman"
+
+Kind configuration:
+    kubernetes/kind-config.yml
+
+Characteristics:
+- API address restricted to 127.0.0.1;
+- cluster port 30080 forwarded to local port 80;
+- one control-plane and three workers.
+
+Cluster creation:
+
+    kind create cluster `
+      --name tempconverter-k8s `
+      --config .\kubernetes\kind-config.yml
+
+    kubectl config use-context kind-tempconverter-k8s
+    kubectl get nodes
+
+Result:
+    tempconverter-k8s-control-plane   Ready   control-plane
+    tempconverter-k8s-worker          Ready
+    tempconverter-k8s-worker2         Ready
+    tempconverter-k8s-worker3         Ready
+
+Namespace creation:
+
+    kubectl create namespace tempconverter
+
+Creating secrets without displaying their values:
+
+    kubectl create secret generic tempconverter-db-secret `
+      --namespace tempconverter `
+      --from-literal=mysql-root-password='<DB_ROOT_PASSWORD>' `
+      --from-literal=mysql-password='<DB_APP_PASSWORD>'
+
+The final manifest is stored in:
+    kubernetes/tempconverter.yml
+
+Defined resources:
+- 1 GiB mysql-data PersistentVolumeClaim;
+- db ClusterIP Service on port 3306;
+- MySQL Deployment with one replica;
+- tempconverter NodePort Service on external port 30080;
+- TempConverter Deployment with two replicas;
+- initContainer waiting for MySQL;
+- readiness probes;
+- resource requests and limits;
+- pod anti-affinity based on hostname;
+- runAsUser: 10001;
+- runAsNonRoot: true;
+- allowPrivilegeEscalation: false;
+- imagePullPolicy: IfNotPresent.
+
+Because the private registry image could not be downloaded automatically, the image
+already available in Podman was loaded into Kind through an archive:
+
+    podman save `
+      --format docker-archive `
+      --output .\tempconverter-dev.tar `
+      ghcr.io/ayakyh/tempconverter:dev
+
+    kind load image-archive `
+      .\tempconverter-dev.tar `
+      --name tempconverter-k8s
+
+The image was checked on all four nodes:
+
+    podman exec tempconverter-k8s-control-plane crictl images |
+      Select-String "tempconverter"
+
+    podman exec tempconverter-k8s-worker crictl images |
+      Select-String "tempconverter"
+
+    podman exec tempconverter-k8s-worker2 crictl images |
+      Select-String "tempconverter"
+
+    podman exec tempconverter-k8s-worker3 crictl images |
+      Select-String "tempconverter"
+
+Result:
+- image ghcr.io/ayakyh/tempconverter:dev present on every node.
+
+Manifest validation and application:
+
+    kubectl apply --dry-run=client -f .\kubernetes\tempconverter.yml
+    kubectl apply -f .\kubernetes\tempconverter.yml
+
+    kubectl rollout status deployment/mysql `
+      -n tempconverter `
+      --timeout=5m
+
+    kubectl rollout status deployment/tempconverter `
+      -n tempconverter `
+      --timeout=5m
+
+Result:
+    deployment "mysql" successfully rolled out
+    deployment "tempconverter" successfully rolled out
+
+Initial final state:
+
+    kubectl get deployments -n tempconverter
+    kubectl get pods -n tempconverter -o wide
+    kubectl get services -n tempconverter
+    kubectl get pvc -n tempconverter
+
+Result:
+
+    DEPLOYMENTS
+    mysql           1/1
+    tempconverter   2/2
+
+    PODS
+    mysql           1/1 Running   worker2
+    tempconverter   1/1 Running   worker
+    tempconverter   1/1 Running   worker3
+
+    SERVICES
+    db              ClusterIP   3306/TCP
+    tempconverter   NodePort    80:30080/TCP
+
+    PVC
+    mysql-data      Bound       1Gi
+
+HTTP test:
+
+    $response = Invoke-WebRequest -UseBasicParsing http://127.0.0.1
+    $response.StatusCode
+    $response.Content | Select-String "<title>TempConverter</title>"
+
+Result:
+    200
+    <title>TempConverter</title>
+
+Scaling test from two to three replicas:
+
+    kubectl scale deployment tempconverter `
+      --namespace tempconverter `
+      --replicas=3
+
+    kubectl rollout status deployment/tempconverter `
+      --namespace tempconverter `
+      --timeout=5m
+
+    kubectl get pods `
+      -n tempconverter `
+      -l app=tempconverter `
+      -o wide
+
+Result:
+    tempconverter   3/3
+
+Distribution:
+- worker;
+- worker2;
+- worker3.
+
+HTTP test after scaling:
+    HTTP 200
+
+Return to two replicas:
+
+    kubectl scale deployment tempconverter `
+      --namespace tempconverter `
+      --replicas=2
+
+    kubectl rollout status deployment/tempconverter `
+      --namespace tempconverter `
+      --timeout=5m
+
+Result:
+    tempconverter   2/2
+
+===============================================================================
+7. KUBERNETES PERSISTENCE AND HIGH-AVAILABILITY TESTS
+===============================================================================
+
+7.1 Functional test and database insertion
+------------------------------------------
+
+A conversion was performed in the browser:
+
+    25 °C -> 77 °F
+
+The database was queried without displaying the password:
+
+    $MysqlPod = kubectl get pods `
+      -n tempconverter `
+      -l app=mysql `
+      -o jsonpath='{.items[0].metadata.name}'
+
+    # Temporary retrieval of the secret, value not displayed
+    $EncodedPassword = kubectl get secret tempconverter-db-secret `
+      -n tempconverter `
+      -o jsonpath='{.data.mysql-password}'
+
+    $DbPassword = [System.Text.Encoding]::UTF8.GetString(
+      [System.Convert]::FromBase64String($EncodedPassword)
+    )
+
+    kubectl exec `
+      -n tempconverter `
+      $MysqlPod `
+      -- env "MYSQL_PWD=$DbPassword" `
+      mysql `
+      -utempapp `
+      -D tempconverter `
+      -e "SELECT id, celsius, fahrenheit, date FROM temperature;"
+
+Result:
+
+    id   celsius   fahrenheit   date
+    1    25        77           2026-07-27 17:49:11
+
+Variable cleanup:
+
+    $DbPassword = $null
+    $EncodedPassword = $null
+    [GC]::Collect()
+
+7.2 MySQL persistence test
+--------------------------
+
+Intentional deletion of the MySQL pod:
+
+    kubectl delete pod -n tempconverter $MysqlPod
+
+Kubernetes automatically created a new pod:
+
+    old: mysql-...-zbz9q
+    new: mysql-...-sddlf
+
+Verification:
+
+    kubectl rollout status deployment/mysql `
+      -n tempconverter `
+      --timeout=5m
+
+Result:
+    deployment "mysql" successfully rolled out
+
+The same SQL query was executed on the new pod.
+
+Result:
+
+    id   celsius   fahrenheit   date
+    1    25        77           2026-07-27 17:49:11
+
+Conclusion:
+- MySQL pod replaced;
+- data preserved;
+- mysql-data PersistentVolumeClaim working correctly.
+
+7.3 Application high-availability test
+--------------------------------------
+
+One of the two TempConverter pods was deleted:
+
+    $AppPod = kubectl get pods `
+      -n tempconverter `
+      -l app=tempconverter `
+      -o jsonpath='{.items[0].metadata.name}'
+
+    kubectl delete pod -n tempconverter $AppPod
+
+Fifteen requests were sent while Kubernetes replaced the pod:
+
+    1..15 | ForEach-Object {
+      try {
+        $Status = (
+          Invoke-WebRequest `
+            -UseBasicParsing `
+            -Uri "http://127.0.0.1" `
+            -TimeoutSec 2
+        ).StatusCode
+
+        "{0:HH:mm:ss} - HTTP {1}" -f (Get-Date), $Status
+      }
+      catch {
+        "{0:HH:mm:ss} - ERROR" -f (Get-Date)
+      }
+
+      Start-Sleep -Seconds 1
+    }
+
+Result:
+- fifteen HTTP 200 responses;
+- no visible interruption;
+- Kubernetes automatically recreated the deleted pod;
+- deployment returned to 2/2.
+
+Final verification:
+
+    kubectl rollout status deployment/tempconverter `
+      -n tempconverter `
+      --timeout=5m
+
+    kubectl get pods `
+      -n tempconverter `
+      -l app=tempconverter `
+      -o wide
+
+Result:
+    deployment "tempconverter" successfully rolled out
+    two 1/1 Running pods on two different workers.
+
+===============================================================================
+8. SAVING THE KUBERNETES CONFIGURATION IN GIT
+===============================================================================
+
+Files added:
+- kubernetes/kind-config.yml
+- kubernetes/tempconverter.yml
+
+Secret check:
+
+    git diff --cached |
+      Select-String -Pattern `
+        "ghp_|github_pat_|SWMTKN-|BEGIN.*PRIVATE KEY|docker-password"
+
+Result:
+- no matches.
+
+Commit and push:
+
+    git commit -m "Add Kubernetes deployment"
+    git push origin devops-practice
+
+Result:
+
+    9e235a1 Add Kubernetes deployment
+    devops-practice -> devops-practice
+    nothing to commit, working tree clean
+
+===============================================================================
+9. FINAL PROJECT STATUS
+===============================================================================
+
+Containerisation
+- functional Python image;
+- non-root user;
+- port 5000;
+- environment variables;
+- image published on GHCR.
+
+Local Podman
+- application and MySQL on a dedicated network;
+- persistent MySQL volume;
+- conversion stored;
+- HTTP 200.
+
+Continuous Integration
+- unit tests;
+- MySQL integration test;
+- automated image build;
+- successful GitHub Actions workflow.
+
+Docker Swarm
+- three nodes;
+- replicated application service;
+- overlay network;
+- routing mesh;
+- MySQL volume;
+- scaling 2 -> 3 -> 2;
+- HTTP 200 through all three addresses.
+
+Kubernetes
+- one control-plane and three workers;
+- Deployments and Services;
+- MySQL PersistentVolumeClaim;
+- readiness probes;
+- resource limits;
+- non-root execution;
+- anti-affinity;
+- scaling 2 -> 3 -> 2;
+- persistence confirmed after MySQL pod deletion;
+- high availability confirmed after application pod deletion.
+
+Main Git history
+- 52a1787 Containerize tempconverter application
+- bc5c6d7 Set HTML title to TempConverter
+- 31c7159 Add simple tests and CI pipeline
+- 3864f10 Add Docker Swarm deployment
+- 9e235a1 Add Kubernetes deployment
+
+End of cleaned walkthrough.
